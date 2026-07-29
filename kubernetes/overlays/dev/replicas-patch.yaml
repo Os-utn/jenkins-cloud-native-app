@@ -1,0 +1,6 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jenkins-cloud-native-app
+spec:
+  replicas: 1

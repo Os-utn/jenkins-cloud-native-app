@@ -1,0 +1,609 @@
+pipeline {
+    agent none
+
+    environment {
+        // Variables generales
+        APP_NAME = 'jenkins-cloud-native-app'
+        ENVIRONMENT = "${params.ENVIRONMENT ?: 'dev'}"
+        AWS_REGION = 'us-east-1'
+        TF_STATE_BUCKET = 'jenkins-tf-state'
+        DOCKER_REGISTRY = '123456789012.dkr.ecr.us-east-1.amazonaws.com'
+        PROMETHEUS_URL = 'http://prometheus.monitoring.svc.cluster.local:9090'
+        VAULT_ADDR = 'https://vault.example.com'
+        BUILD_TIMESTAMP = "${env.BUILD_NUMBER}"
+    }
+
+    parameters {
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev', 'staging', 'production'],
+            description: 'Ambiente de despliegue'
+        )
+        string(
+            name: 'APP_VERSION',
+            defaultValue: 'latest',
+            description: 'Versión de la aplicación'
+        )
+        booleanParam(
+            name: 'DEPLOY_INFRASTRUCTURE',
+            defaultValue: false,
+            description: 'Desplegar infraestructura con Terraform'
+        )
+        booleanParam(
+            name: 'RUN_CHAOS_EXPERIMENTS',
+            defaultValue: false,
+            description: 'Ejecutar experimentos de Chaos Engineering'
+        )
+    }
+
+    stages {
+        stage('Validación de Código y Seguridad') {
+            parallel {
+                stage('Análisis de Código') {
+                    agent {
+                        docker {
+                            image 'sonarsource/sonar-scanner-cli:latest'
+                        }
+                    }
+                    steps {
+                        echo '🔍 Analizando código con SonarQube...'
+                        withSonarQubeEnv('SonarQube') {
+                            sh '''
+                                sonar-scanner \
+                                    -Dsonar.projectKey=${APP_NAME} \
+                                    -Dsonar.sources=. \
+                                    -Dsonar.host.url=${SONAR_HOST_URL} \
+                                    -Dsonar.login=${SONAR_TOKEN}
+                            '''
+                        }
+                    }
+                }
+
+                stage('Escaneo de Vulnerabilidades') {
+                    agent {
+                        docker {
+                            image 'aquasec/trivy:latest'
+                        }
+                    }
+                    steps {
+                        echo '🔐 Escaneando dependencias...'
+                        sh '''
+                            trivy fs --severity HIGH,CRITICAL --exit-code 0 .
+                            trivy image ${DOCKER_REGISTRY}/${APP_NAME}:${APP_VERSION} --severity HIGH,CRITICAL
+                        '''
+                    }
+                }
+
+                stage('Secret Detection') {
+                    agent { label 'docker' }
+                    steps {
+                        echo '🔑 Detectando secretos en código...'
+                        sh '''
+                            git secrets --scan
+                            trufflehog --regex --entropy=True .
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Infraestructura como Código') {
+            when {
+                expression { params.DEPLOY_INFRASTRUCTURE }
+            }
+            agent { label 'docker' }
+            environment {
+                TF_VAR_environment = "${ENVIRONMENT}"
+                TF_VAR_aws_region = "${AWS_REGION}"
+            }
+            steps {
+                echo '🏗 Desplegando infraestructura con Terraform...'
+                script {
+                    sh """
+                        cd infrastructure/terraform/environments/${ENVIRONMENT}
+
+                        # Inicializar Terraform
+                        terraform init \
+                            -backend-config="bucket=${TF_STATE_BUCKET}" \
+                            -backend-config="key=${APP_NAME}/${ENVIRONMENT}/terraform.tfstate"
+
+                        # Planificar cambios
+                        terraform plan -out=tfplan
+                    """
+
+                    // Aprobación manual para producción (paso de Jenkins, no de shell)
+                    if (ENVIRONMENT == 'production') {
+                        echo '📝 Revisión manual requerida para producción'
+                        input message: '¿Aprobar despliegue en producción?', ok: 'Sí'
+                    }
+
+                    sh """
+                        cd infrastructure/terraform/environments/${ENVIRONMENT}
+
+                        terraform apply tfplan
+
+                        # Guardar outputs
+                        terraform output -json > outputs.json
+                    """
+                }
+            }
+        }
+
+        stage('Build y Push de Imágenes') {
+            agent { label 'docker' }
+            environment {
+                ECR_REGISTRY = "${DOCKER_REGISTRY}"
+            }
+            steps {
+                echo '🏗 Construyendo y subiendo imágenes...'
+                script {
+                    sh """
+                        # Login a ECR
+                        aws ecr get-login-password --region ${AWS_REGION} | \
+                            docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+                        # Construir multi-arch
+                        docker buildx build \
+                            --platform linux/amd64,linux/arm64 \
+                            --tag ${ECR_REGISTRY}/${APP_NAME}:${APP_VERSION} \
+                            --tag ${ECR_REGISTRY}/${APP_NAME}:${BUILD_TIMESTAMP} \
+                            --push .
+                    """
+                }
+            }
+        }
+
+        stage('Pruebas de Rendimiento y Escalabilidad') {
+            agent { label 'docker' }
+            steps {
+                echo '⚡ Ejecutando pruebas de rendimiento...'
+                script {
+                    // Escenarios de prueba
+                    def scenarios = [
+                        'smoke': 10,
+                        'load': 100,
+                        'stress': 500,
+                        'spike': 1000
+                    ]
+
+                    scenarios.each { name, users ->
+                        sh """
+                            echo "=== Ejecutando prueba: ${name} con ${users} usuarios ==="
+                            k6 run \
+                                -e SCENARIO=${name} \
+                                -e USERS=${users} \
+                                -e DURATION=60s \
+                                tests/performance/scenario.js
+                        """
+                    }
+                }
+            }
+            post {
+                always {
+                    // Publicar resultados de rendimiento
+                    publishHTML([
+                        allowMissing: true,
+                        alwaysLinkToLastBuild: false,
+                        keepAll: true,
+                        reportDir: 'performance-reports/',
+                        reportFiles: 'index.html',
+                        reportName: 'Performance Tests'
+                    ])
+                }
+            }
+        }
+
+        stage('Service Mesh con Istio') {
+            when {
+                expression { ENVIRONMENT == 'production' }
+            }
+            agent { label 'docker' }
+            steps {
+                echo '🌐 Configurando Istio Service Mesh...'
+                script {
+                    // Desplegar VirtualService y DestinationRule
+                    sh """
+                        kubectl apply -f - <<EOF
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: ${APP_NAME}-vs
+  namespace: ${ENVIRONMENT}
+spec:
+  hosts:
+  - ${APP_NAME}
+  http:
+  - route:
+    - destination:
+        host: ${APP_NAME}
+        port:
+          number: 8080
+      weight: 90
+    - destination:
+        host: ${APP_NAME}-canary
+        port:
+          number: 8080
+      weight: 10
+    mirror:
+      host: ${APP_NAME}-mirror
+    retries:
+      attempts: 3
+      perTryTimeout: 2s
+    fault:
+      delay:
+        percentage:
+          value: 0.1
+        fixedDelay: 5s
+EOF
+                    """
+
+                    // Configurar Circuit Breaking
+                    sh """
+                        kubectl apply -f - <<EOF
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: ${APP_NAME}-dr
+  namespace: ${ENVIRONMENT}
+spec:
+  host: ${APP_NAME}
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        maxConnections: 100
+    loadBalancer:
+      simple: ROUND_ROBIN
+    outlierDetection:
+      consecutive5xxErrors: 5
+      interval: 30s
+      baseEjectionTime: 60s
+EOF
+                    """
+                }
+            }
+        }
+
+        stage('Chaos Engineering') {
+            when {
+                expression { params.RUN_CHAOS_EXPERIMENTS && ENVIRONMENT != 'production' }
+            }
+            agent { label 'docker' }
+            steps {
+                echo '🧪 Ejecutando experimentos de Chaos Engineering...'
+                script {
+                    // Instalar Litmus
+                    sh """
+                        kubectl create ns chaos-testing --dry-run=client -o yaml | kubectl apply -f -
+                        kubectl apply -f https://litmuschaos.github.io/litmus/litmus-operator-latest.yaml
+                        kubectl apply -f chaos/experiments/
+                    """
+
+                    // Ejecutar experimentos
+                    def experiments = [
+                        'pod-failure': 'Pod Failure Experiment',
+                        'network-latency': 'Network Latency Experiment'
+                    ]
+
+                    experiments.each { name, description ->
+                        sh """
+                            echo "=== Ejecutando: ${description} ==="
+                            kubectl apply -f chaos/experiments/${name}.yaml
+
+                            # Esperar a que termine
+                            timeout 300 sh -c '
+                                while [ "\$(kubectl get chaosresult ${name}-result -o jsonpath="{.status.experimentStatus.verdict}" 2>/dev/null)" != "Pass" ]; do
+                                    echo "Esperando experimento ${name}..."
+                                    sleep 10
+                                done
+                            '
+
+                            # Verificar recuperación
+                            kubectl get pods -n ${ENVIRONMENT} | grep -v Terminating
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Blue/Green Deployment') {
+            when {
+                expression { ENVIRONMENT == 'production' }
+            }
+            agent { label 'docker' }
+            steps {
+                echo '🔵🔴 Desplegando con estrategia Blue/Green...'
+                script {
+                    // El color activo vive en el selector del Service. En el primer despliegue
+                    // el Service todavía no existe: la lectura no debe abortar el pipeline.
+                    def currentColor = sh(
+                        script: "kubectl get service ${APP_NAME} -n ${ENVIRONMENT} -o jsonpath='{.spec.selector.color}' 2>/dev/null || true",
+                        returnStdout: true
+                    ).trim()
+
+                    def newColor = currentColor == 'blue' ? 'green' : 'blue'
+                    echo currentColor
+                        ? "Color activo: ${currentColor} → se despliega ${newColor}"
+                        : "Primer despliegue en ${ENVIRONMENT} → se despliega ${newColor}"
+
+                    // La imagen del deployment es la construida en este build, no ':latest'
+                    def image = "${DOCKER_REGISTRY}/${APP_NAME}:${params.APP_VERSION}"
+
+                    sh """
+                        sed -e "s/COLOR_PLACEHOLDER/${newColor}/g" \
+                            -e "s|IMAGE_PLACEHOLDER|${image}|g" \
+                            kubernetes/overlays/${ENVIRONMENT}/deployment.yaml | kubectl apply -f -
+
+                        kubectl rollout status deployment/${APP_NAME}-${newColor} -n ${ENVIRONMENT} --timeout=300s
+
+                        # Service de preview por color: da un nombre DNS estable al color que
+                        # aún no recibe tráfico, que es contra el que corre la prueba de humo
+                        kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${APP_NAME}-${newColor}
+  namespace: ${ENVIRONMENT}
+  labels:
+    app: ${APP_NAME}
+    color: ${newColor}
+spec:
+  selector:
+    app: ${APP_NAME}
+    color: ${newColor}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+EOF
+
+                        # Prueba de humo (sin -t: el agente de Jenkins no tiene TTY)
+                        kubectl run smoke-test-${BUILD_NUMBER} --image=busybox --rm -i --restart=Never -n ${ENVIRONMENT} -- \
+                            wget -qO- http://${APP_NAME}-${newColor}.${ENVIRONMENT}.svc.cluster.local:8080/health
+                    """
+
+                    // Switch de tráfico: el Service público pasa a apuntar al nuevo color
+                    sh """
+                        kubectl apply -f kubernetes/base/service.yaml -n ${ENVIRONMENT}
+
+                        kubectl patch service ${APP_NAME} -n ${ENVIRONMENT} -p \
+                            '{"spec":{"selector":{"app":"${APP_NAME}","color":"${newColor}"}}}'
+
+                        kubectl label service ${APP_NAME} -n ${ENVIRONMENT} color=${newColor} --overwrite
+                    """
+
+                    // El color anterior se conserva escalado a 0 en vez de borrarse tras una
+                    // espera fija: el rollback vuelve a escalarlo y repunta el Service en
+                    // segundos, y el agente no queda bloqueado 5 minutos en un sleep.
+                    if (currentColor) {
+                        sh "kubectl scale deployment ${APP_NAME}-${currentColor} -n ${ENVIRONMENT} --replicas=0"
+                        echo "Versión anterior (${currentColor}) conservada a 0 réplicas para rollback inmediato"
+                    }
+                }
+            }
+        }
+
+        stage('Auto-Scaling basado en Métricas') {
+            when {
+                expression { ENVIRONMENT == 'production' && params.DEPLOY_INFRASTRUCTURE }
+            }
+            agent { label 'docker' }
+            steps {
+                echo '📈 Configurando auto-scaling...'
+                script {
+                    // Corre DESPUÉS de Blue/Green: el autoscaler debe apuntar al Deployment
+                    // que acaba de recibir el tráfico, no al color que se está retirando.
+                    def target = activeDeployment(APP_NAME, ENVIRONMENT)
+                    echo "Deployment objetivo del autoscaler: ${target}"
+
+                    // KEDA crea y gestiona su propio HPA. Aplicar además un
+                    // HorizontalPodAutoscaler manual sobre el mismo Deployment haría que los
+                    // dos pelearan por el número de réplicas, así que KEDA es el único
+                    // autoscaler y absorbe lo que antes hacía el HPA:
+                    //   - cpu/memory replican los umbrales 70% / 80%
+                    //   - prometheus cubre RPS consultando a Prometheus directamente, sin
+                    //     necesidad de instalar prometheus-adapter
+                    sh """
+                        kubectl apply -f - <<EOF
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ${APP_NAME}-scaledobject
+  namespace: ${ENVIRONMENT}
+spec:
+  scaleTargetRef:
+    name: ${target}
+  minReplicaCount: 2
+  maxReplicaCount: 20
+  triggers:
+  - type: cpu
+    metricType: Utilization
+    metadata:
+      value: '70'
+  - type: memory
+    metricType: Utilization
+    metadata:
+      value: '80'
+  - type: prometheus
+    metadata:
+      serverAddress: ${PROMETHEUS_URL}
+      query: sum(rate(app_http_requests_total{namespace="${ENVIRONMENT}"}[2m]))
+      threshold: '100'
+  - type: aws-sqs-queue
+    metadata:
+      queueName: ${APP_NAME}-queue
+      queueLength: '50'
+      awsRegion: ${AWS_REGION}
+EOF
+                    """
+                }
+            }
+        }
+
+        stage('Monitoreo y Alertas') {
+            agent { label 'docker' }
+            steps {
+                echo '📊 Configurando monitoreo avanzado...'
+                script {
+                    // Configurar Prometheus rules
+                    sh """
+                        kubectl apply -f monitoring/alertmanager/rules.yml
+
+                        # Configurar Grafana dashboards
+                        kubectl create configmap grafana-dashboards \
+                            --from-file=monitoring/grafana/dashboards/ \
+                            -n monitoring --dry-run=client -o yaml | kubectl apply -f -
+                    """
+
+                    // Verificar métricas
+                    def metrics = [
+                        'app_requests_total',
+                        'app_response_time_seconds',
+                        'app_error_rate',
+                        'container_cpu_usage',
+                        'container_memory_usage'
+                    ]
+
+                    metrics.each { metric ->
+                        sh """
+                            echo "Verificando métrica: ${metric}"
+                            curl -s -G ${PROMETHEUS_URL}/api/v1/query \
+                                --data-urlencode "query=${metric}" | jq .
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('GitOps Sync con ArgoCD') {
+            when {
+                expression { ENVIRONMENT == 'production' }
+            }
+            agent { label 'docker' }
+            steps {
+                echo '🔄 Sincronizando con ArgoCD...'
+                script {
+                    sh """
+                        argocd app sync ${APP_NAME}-${ENVIRONMENT} \
+                            --grpc-web \
+                            --server argocd.example.com
+
+                        # Esperar sincronización
+                        argocd app wait ${APP_NAME}-${ENVIRONMENT} \
+                            --health \
+                            --timeout 300 \
+                            --grpc-web \
+                            --server argocd.example.com
+                    """
+                }
+            }
+        }
+
+        stage('Recovery Automático') {
+            when {
+                expression { ENVIRONMENT == 'production' }
+            }
+            agent { label 'docker' }
+            steps {
+                echo '🔄 Configurando recovery automático...'
+                script {
+                    def target = activeDeployment(APP_NAME, ENVIRONMENT)
+                    echo "Deployment activo: ${target}"
+
+                    // El PDB selecciona por 'app', así que cubre el color activo y el que
+                    // queda en reserva sin depender del nombre del Deployment.
+                    sh """
+                        kubectl apply -f - <<EOF
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ${APP_NAME}-pdb
+  namespace: ${ENVIRONMENT}
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: ${APP_NAME}
+EOF
+                    """
+
+                    // Las probes se declaran en el manifiesto (kubernetes/base y el overlay
+                    // de producción), no se inyectan con un patch: aquí se verifica que el
+                    // Deployment desplegado realmente las tenga, que es lo que sostiene el
+                    // self-healing. Si falta alguna, el stage falla en vez de dar falso verde.
+                    sh """
+                        set -e
+                        for probe in livenessProbe readinessProbe startupProbe; do
+                            value=\$(kubectl get deployment ${target} -n ${ENVIRONMENT} \
+                                -o jsonpath="{.spec.template.spec.containers[0].\${probe}}")
+                            if [ -z "\$value" ]; then
+                                echo "❌ ${target} no define \${probe}"
+                                exit 1
+                            fi
+                            echo "✅ \${probe} configurada"
+                        done
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo '✅ Pipeline completado exitosamente'
+            script {
+                // Enviar notificación a Slack
+                slackSend(
+                    color: 'good',
+                    message: """✅ Pipeline exitoso: ${env.JOB_NAME} #${env.BUILD_NUMBER}
+Ambiente: ${ENVIRONMENT}
+Versión: ${params.APP_VERSION}
+URL: ${env.BUILD_URL}
+Dashboard: https://grafana.example.com/d/${APP_NAME}
+"""
+                )
+            }
+        }
+        failure {
+            echo '❌ Pipeline falló. Iniciando recovery...'
+            script {
+                if (ENVIRONMENT == 'production') {
+                    // rollback.sh resuelve por sí mismo el Deployment a revertir (en
+                    // producción, el color activo del Service); un 'rollout undo' fijo
+                    // sobre ${APP_NAME} apuntaría a un Deployment que no existe bajo
+                    // Blue/Green y el rollback fallaría justo cuando hace falta.
+                    sh "./scripts/rollback.sh ${ENVIRONMENT}"
+                }
+            }
+            slackSend(
+                color: 'danger',
+                message: """❌ Pipeline fallido: ${env.JOB_NAME} #${env.BUILD_NUMBER}
+Ambiente: ${ENVIRONMENT}
+URL: ${env.BUILD_URL}
+Rollback automático ejecutado.
+"""
+            )
+        }
+        always {
+            echo '🧹 Limpiando recursos...'
+            cleanWs()
+        }
+    }
+}
+
+// Resuelve el nombre real del Deployment de un ambiente.
+// En producción el despliegue Blue/Green crea <app>-blue / <app>-green y el color
+// activo vive en el selector del Service, así que ningún recurso que apunte a un
+// Deployment (autoscaler, PDB, probes, rollback) puede asumir el nombre base.
+// En el resto de ambientes el Deployment conserva el nombre de la aplicación.
+def activeDeployment(String appName, String environment) {
+    if (environment != 'production') {
+        return appName
+    }
+
+    def color = sh(
+        script: "kubectl get service ${appName} -n ${environment} -o jsonpath='{.spec.selector.color}' 2>/dev/null || true",
+        returnStdout: true
+    ).trim()
+
+    return color ? "${appName}-${color}" : "${appName}-blue"
+}

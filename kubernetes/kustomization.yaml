@@ -1,0 +1,7 @@
+# Kustomization raíz — por defecto apunta al base.
+# Para un ambiente concreto usar: kubectl apply -k kubernetes/overlays/<ambiente>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - base

@@ -1,0 +1,56 @@
+apiVersion: litmuschaos.io/v1alpha1
+kind: ChaosExperiment
+metadata:
+  name: network-latency
+  namespace: chaos-testing
+spec:
+  definition:
+    scope: Namespaced
+    permissions:
+      - apiGroups:
+          - ""
+          - "apps"
+          - "litmuschaos.io"
+        resources:
+          - "deployments"
+          - "replicasets"
+          - "pods"
+          - "jobs"
+        verbs:
+          - "create"
+          - "list"
+          - "get"
+          - "patch"
+          - "update"
+          - "delete"
+          - "deletecollection"
+    image: "litmuschaos/go-runner:latest"
+    args:
+      - -c
+      - ./experiments -name pod-network-latency
+    command:
+      - /bin/bash
+    env:
+      - name: TOTAL_CHAOS_DURATION
+        value: '60'
+      - name: NETWORK_INTERFACE
+        value: 'eth0'
+      - name: NETWORK_LATENCY
+        value: '2000'   # ms de latencia inyectada
+      - name: JITTER
+        value: '0'
+      - name: PODS_AFFECTED_PERC
+        value: '30'
+      - name: LIB
+        value: 'litmus'
+      - name: CONTAINER_RUNTIME
+        value: 'containerd'
+      - name: SOCKET_PATH
+        value: '/run/containerd/containerd.sock'
+      - name: TARGET_PODS
+        value: ''
+    labels:
+      name: network-latency
+      app.kubernetes.io/part-of: litmus
+      app.kubernetes.io/component: experiment
+      app.kubernetes.io/version: latest

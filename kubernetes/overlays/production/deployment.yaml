@@ -1,0 +1,53 @@
+# Plantilla Blue/Green — COLOR_PLACEHOLDER se sustituye con 'blue' o 'green' desde el pipeline
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jenkins-cloud-native-app-COLOR_PLACEHOLDER
+  namespace: production
+  labels:
+    app: jenkins-cloud-native-app
+    color: COLOR_PLACEHOLDER
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: jenkins-cloud-native-app
+      color: COLOR_PLACEHOLDER
+  template:
+    metadata:
+      labels:
+        app: jenkins-cloud-native-app
+        color: COLOR_PLACEHOLDER
+    spec:
+      containers:
+        - name: app
+          # IMAGE_PLACEHOLDER lo sustituye el pipeline por la imagen construida en el build
+          image: IMAGE_PLACEHOLDER
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          # El stage 'Recovery Automático' verifica que las tres probes existan
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 10

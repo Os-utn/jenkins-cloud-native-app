@@ -1,0 +1,10 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+outputs.json
+crash.log
+*.tfvars
+!*.tfvars.example
+.DS_Store

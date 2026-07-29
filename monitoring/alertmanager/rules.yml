@@ -1,0 +1,48 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: jenkins-cloud-native-app-rules
+  namespace: monitoring
+  labels:
+    release: prometheus
+spec:
+  groups:
+    - name: jenkins-cloud-native-app.rules
+      rules:
+        - alert: HighErrorRate
+          expr: |
+            sum(rate(app_http_requests_total{status_code=~"5.."}[5m]))
+              / sum(rate(app_http_requests_total[5m])) * 100 > 5
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Tasa de errores 5xx mayor al 5%"
+            description: "La aplicación lleva 5 minutos con más de 5% de errores 5xx."
+
+        - alert: HighResponseTime
+          expr: avg(rate(app_response_time_seconds_sum[5m]) / rate(app_response_time_seconds_count[5m])) > 0.5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Tiempo de respuesta promedio mayor a 500ms"
+            description: "PERFORMANCE_THRESHOLD superado durante 5 minutos."
+
+        - alert: HighCpuUsage
+          expr: avg(rate(container_cpu_usage_seconds_total[5m])) * 100 > 80
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Uso de CPU mayor al 80%"
+            description: "El HPA debería estar escalando; verificar si llegó a maxReplicas."
+
+        - alert: PodCrashLooping
+          expr: increase(kube_pod_container_status_restarts_total[15m]) > 3
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Pod en CrashLoopBackOff"
+            description: "El pod {{ $labels.pod }} se reinició más de 3 veces en 15 minutos."
