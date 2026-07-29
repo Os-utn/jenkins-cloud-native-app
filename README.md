@@ -12,6 +12,11 @@ métricas y **recovery automático** de servicios.
 
 ```text
 jenkins-cloud-native-app/
+├── app/                           # el servicio que despliega el pipeline
+│   ├── src/                       # app.js (rutas), config, metrics, db, cache
+│   └── tests/{unit,integration}/
+├── Dockerfile                     # imagen multi-stage que construye el pipeline
+├── docker/docker-compose.dev.yml  # Postgres + Redis locales para ejecutarlo sin AWS
 ├── infrastructure/terraform/
 │   ├── main.tf                    # VPC + EKS + RDS + ElastiCache (módulos)
 │   ├── variables.tf / outputs.tf
@@ -28,27 +33,140 @@ jenkins-cloud-native-app/
 │   ├── prometheus/prometheus.yml  # service discovery de pods + cAdvisor
 │   ├── alertmanager/rules.yml     # PrometheusRule: errores, latencia, CPU, crashloops
 │   └── grafana/dashboards/
-├── chaos/experiments/             # pod-failure.yaml, network-latency.yaml (Litmus)
+├── chaos/
+│   ├── experiments/               # definición de los experimentos (Litmus)
+│   ├── engines/                   # ChaosEngine: lo que realmente los ejecuta
+│   └── rbac.yaml                  # ServiceAccount litmus-admin + Role/RoleBinding
 ├── scripts/                       # deploy.sh, monitor.sh, rollback.sh
 ├── tests/performance/scenario.js  # K6: smoke / load / stress / spike
 ├── Jenkinsfile.expert
 └── README.md
 ```
 
+## La aplicación
+
+Servicio de órdenes en Node.js/Express que escucha en **8080** —el puerto que ya
+esperaban los manifiestos— con PostgreSQL (RDS) y Redis (ElastiCache) como dependencias.
+
+| Endpoint | Para qué |
+| --- | --- |
+| `GET /health` | **Liveness y startup.** Solo responde si el proceso vive; no consulta dependencias |
+| `GET /ready` | **Readiness.** 503 si PostgreSQL no responde; el caché caído no lo hace fallar |
+| `GET /metrics` | Formato de exposición de Prometheus: `app_http_requests_total`, `app_response_time_seconds`, `app_cache_operations_total` y las métricas del proceso |
+| `POST /orders` | Crea una orden (valida entrada, 400 si es inválida) |
+| `GET /orders/:id` | Lee con caché en Redis (`source: cache` o `database`) |
+| `GET /orders` | Lista las últimas órdenes (límite acotado a 200) |
+
+Dos decisiones que conviene no deshacer sin pensarlo:
+
+- **`/health` no toca la base de datos a propósito.** Si el liveness dependiera de RDS,
+  una caída de la base haría fallar el liveness de todas las réplicas y Kubernetes las
+  reiniciaría en cascada, empeorando el incidente. Esa comprobación va en `/ready`, que
+  saca el pod del Service sin reiniciarlo.
+- **El `reconnectStrategy` de Redis nunca devuelve un `Error`.** En la práctica anterior
+  devolverlo hacía que node-redis cerrara el cliente de forma permanente: tras un corte
+  largo el servicio ya no volvía a conectarse aunque Redis regresara. Verificado aquí con
+  un corte de 80s: se reconecta solo en menos de 10s.
+
+```bash
+# Ejecutar en local (sustituye RDS y ElastiCache por contenedores)
+docker compose -f docker/docker-compose.dev.yml up -d --build
+curl http://localhost:8080/ready
+curl -X POST http://localhost:8080/orders -H 'Content-Type: application/json' \
+     -d '{"customer":"Osmar","amount":149.5}'
+curl http://localhost:8080/orders/1     # 1a vez: database
+curl http://localhost:8080/orders/1     # 2a vez: cache
+
+# Pruebas
+cd app && npm ci && npm run test:unit          # 21 tests, sin dependencias
+npm run test:integration                       # 11 tests contra el stack levantado
+
+# Con Prometheus scrapeando el servicio
+docker compose -f docker/docker-compose.dev.yml --profile monitoring up -d
+open http://localhost:9090/targets
+```
+
+La imagen es multi-stage: la final no lleva dependencias de desarrollo, corre como
+usuario `node` (no root), trae `HEALTHCHECK` y usa `tini` como PID 1 para que el
+`SIGTERM` de un rollout llegue al proceso y el cierre ordenado se ejecute.
+
+## GitOps con ArgoCD
+
+El repositorio es la fuente de verdad: el pipeline **no aplica** el despliegue en el
+clúster, escribe la versión en `kubernetes/overlays/<ambiente>/kustomization.yaml`
+(`kustomize edit set image` + commit con `[skip ci]`) y ArgoCD lleva el clúster a ese
+commit. Un `argocd app sync` disparado desde el pipeline sería un despliegue
+imperativo con otro nombre.
+
+```text
+gitops/
+├── appproject.yaml            # acota repos, namespaces y tipos de recurso permitidos
+└── applications/{dev,staging,production}.yaml
+```
+
+| Ambiente | Sincronización | Por qué |
+| --- | --- | --- |
+| dev, staging | `automated` con `prune` y `selfHeal` | ArgoCD es el único que escribe: puede revertir cambios manuales sin pisar a nadie |
+| production | manual, sin `selfHeal` | El despliegue es Blue/Green y lo conduce el pipeline |
+
+**La excepción de producción es deliberada, no un olvido.** Con `selfHeal` activo,
+ArgoCD vería el selector del Service —que el Blue/Green mueve de color— como una
+desviación y lo devolvería al valor del repositorio a mitad del switch, enviando
+tráfico a la versión que se estaba retirando; y `prune` borraría los Deployments de
+color, que no existen en el overlay. La Application se conserva porque lo que sí
+aporta es compatible: detección de desviaciones, historial y sync manual. Ese campo
+del Service está en `ignoreDifferences` para que producción no aparezca
+permanentemente OutOfSync por un cambio esperado.
+
+```bash
+kubectl apply -f gitops/appproject.yaml
+kubectl apply -f gitops/applications/
+argocd app list
+```
+
+## Secret Management con Vault
+
+Ningún valor sensible vive en el repositorio ni en los manifiestos: solo la **ruta**
+del secreto. Vault entra por dos caminos distintos, según quién necesite el dato.
+
+**En el clúster — External Secrets Operator.** `ExternalSecret` declara qué leer de
+Vault y el operador materializa el Secret de Kubernetes; el Deployment lo consume con
+`secretKeyRef`. La autenticación es por ServiceAccount, así que no hay ningún token de
+Vault almacenado en el clúster. El `AppProject` **prohíbe** que ArgoCD gestione
+recursos de tipo `Secret`, para que ningún valor pase por el diff de sincronización.
+
+```text
+kubernetes/vault/cluster-secret-store.yaml      # conexión con Vault (recurso de plataforma)
+kubernetes/overlays/*/externalsecret.yaml       # qué leer, por ambiente
+```
+
+**En el pipeline — `withVault`.** La contraseña que Terraform necesita se lee de Vault
+y existe solo como variable de entorno durante `plan` y `apply`; nunca en un `tfvars`.
+La aprobación manual de producción queda **fuera** del bloque de Vault: una espera
+humana puede durar horas y no hay razón para mantener la credencial en el entorno del
+agente mientras tanto.
+
+Rutas en Vault (motor KV v2), siguiendo `<proyecto>/<ambiente>/<recurso>`:
+
+```text
+secret/jenkins-cloud-native-app/<ambiente>/database   → host, name, user, password
+secret/jenkins-cloud-native-app/<ambiente>/redis      → host
+```
+
 ## Etapas del pipeline (`Jenkinsfile.expert`)
 
 | Etapa | Qué hace | Condición |
 | --- | --- | --- |
-| Validación de Código y Seguridad | SonarQube + Trivy (fs e imagen) + git-secrets/trufflehog (paralelo) | siempre |
-| Infraestructura como Código | `terraform init/plan/apply` por ambiente; **aprobación manual en producción** | `DEPLOY_INFRASTRUCTURE` |
-| Build y Push de Imágenes | `docker buildx` multi-arch (amd64+arm64) → ECR | siempre |
+| Validación de Código y Seguridad | SonarQube + Trivy (fs) + git-secrets/trufflehog + pruebas unitarias del servicio (paralelo) | siempre |
+| Infraestructura como Código | `terraform init/plan/apply` por ambiente con credenciales leídas de Vault; **aprobación manual en producción** | `DEPLOY_INFRASTRUCTURE` |
+| Build y Push de Imágenes | `docker buildx` multi-arch (amd64+arm64) → ECR + escaneo Trivy de la imagen ya construida | siempre |
 | Rendimiento y Escalabilidad | K6 con 4 escenarios: smoke(10), load(100), stress(500), spike(1000) | siempre |
 | Service Mesh con Istio | VirtualService (canary 90/10, mirror, retries, fault injection) + DestinationRule (circuit breaking) | producción |
 | Chaos Engineering | Litmus: pod-failure y network-latency, espera del veredicto `Pass` | `RUN_CHAOS_EXPERIMENTS` y NO producción |
 | Blue/Green Deployment | Detecta color activo, despliega el otro con la imagen del build, smoke test, switch de selector; el color anterior queda a 0 réplicas para rollback | producción |
 | Auto-Scaling | KEDA `ScaledObject` (CPU 70%, memoria 80%, RPS vía Prometheus, cola SQS) sobre el color recién activado | producción + IaC |
 | Monitoreo y Alertas | Aplica PrometheusRule + dashboards de Grafana, verifica métricas | siempre |
-| GitOps Sync con ArgoCD | `argocd app sync` + `wait --health` | producción |
+| GitOps | Publica la versión en el overlay (`kustomize edit set image` + commit) y espera a que ArgoCD sincronice | siempre |
 | Recovery Automático | PodDisruptionBudget + verificación de que el Deployment activo declara las tres probes | producción |
 | `post` | Notificación a Slack; en fallo de producción: `rollback.sh` + `kubectl rollout undo` | siempre |
 
@@ -73,11 +191,18 @@ Esta práctica **no es ejecutable 100% local**; el despliegue real necesita:
 - **AWS CLI v2** configurado (`aws configure` o credenciales de Jenkins) — lo usan el
   login a ECR y los providers de Terraform.
 - **Jenkins** con agentes `docker` y credenciales AWS; plugins *Docker Pipeline*, *JUnit*,
-  *HTML Publisher*, *Slack Notification*, *SonarQube Scanner*.
+  *HTML Publisher*, *Slack Notification*, *SonarQube Scanner* y *HashiCorp Vault*.
+- **Credenciales de Jenkins** que el pipeline referencia por id:
+  - `vault-approle` — AppRole de Vault, usado por `withVault` en la etapa de Terraform.
+  - `github-credentials` — usuario y token con permiso de push, para publicar la versión
+    desplegada en el repositorio (write-back de GitOps).
 - Servicios de plataforma que el pipeline asume ya instalados: **SonarQube**, **ArgoCD**,
-  **Istio**, **KEDA**, **Litmus** y el stack **kube-prometheus** (Prometheus/Alertmanager/Grafana).
-- El password de la base **nunca va en tfvars**: exporta `TF_VAR_db_password` (desde Vault
-  o el secret manager) antes de `terraform plan/apply`.
+  **External Secrets Operator**, **Vault**, **Istio**, **KEDA**, **Litmus** y el stack
+  **kube-prometheus** (Prometheus/Alertmanager/Grafana).
+- El password de la base **nunca va en tfvars**: lo lee `withVault` desde
+  `secret/jenkins-cloud-native-app/<ambiente>/database` y solo existe como variable de
+  entorno durante `terraform plan/apply`. Para ejecutarlo a mano sin Jenkins, exporta
+  `TF_VAR_db_password` desde tu propio Vault.
 
 Lo que sí se puede validar sin infraestructura:
 
@@ -144,6 +269,13 @@ terraform plan -out=tfplan && terraform apply tfplan
 12. **`sleep 300` bloqueando el agente** — la ventana de rollback ya no es una espera fija: el color
     anterior queda a 0 réplicas, así que `rollback.sh` lo reescala y repunta el Service en segundos,
     y la ventana dura hasta el siguiente despliegue.
+13. **Chaos sin `ChaosEngine`** — `chaos/experiments/` solo define los `ChaosExperiment`; en Litmus el
+    CR que ejecuta un experimento (y el que produce el veredicto) es el `ChaosEngine`, que el PDF
+    nunca crea: la etapa esperaba un `ChaosResult` que jamás aparecía y moría a los 300s. Se agregó
+    `chaos/engines/`, la `ServiceAccount` con RBAC que Litmus exige (`chaos/rbac.yaml`), y el
+    pipeline ahora lee el veredicto del propio engine. Además `pod-failure` ejecutaba
+    `-name pod-failure`, que no existe en el binario de go-runner: el experimento real es
+    `pod-delete`.
 
 **Caveats conocidos (fieles al PDF):**
 
@@ -152,15 +284,11 @@ terraform plan -out=tfplan && terraform apply tfplan
 - La consulta de "métrica" `container_cpu_usage` / `container_memory_usage` no existe con esos
   nombres exactos en cAdvisor (`container_cpu_usage_seconds_total`, `container_memory_usage_bytes`);
   la etapa solo imprime la respuesta de Prometheus, no falla.
-- **No hay aplicación ni Dockerfile en el repo**: la etapa `docker buildx build ... .` no puede
-  completar, y todo lo que la sigue (K6, HPA/KEDA, Blue/Green, probes) describe un servicio que este
-  repositorio no contiene.
-- **Falta el `ChaosEngine`**: `chaos/experiments/` define los `ChaosExperiment`, pero en Litmus el CR
-  que dispara un experimento —y el que produce el `ChaosResult` que el pipeline espera— es el
-  `ChaosEngine`. Sin él, el `while` de la etapa agota los 300s.
-- **GitOps y Vault son declarativos solo de nombre**: no hay `Application` de ArgoCD ni repo de
-  manifiestos declarado, y `VAULT_ADDR` se define sin que nada lo use (la higiene real del secreto la
-  da `TF_VAR_db_password`, no Vault).
+- El `ScaledObject` de KEDA declara un trigger sobre la cola SQS `<app>-queue`, pero el servicio no
+  consume esa cola: hoy escala por CPU, memoria y RPS. Para que el trigger tenga efecto real falta
+  un consumidor (y la cola en Terraform).
+- **La `Application` de producción no autosincroniza** (ver la sección de GitOps): con Blue/Green
+  activo es la única configuración correcta, pero significa que producción no se autorrepara sola.
 - **Terraform, antes de un `apply` real**: el backend S3 no declara tabla de locking, no se crea el
   OIDC provider que KEDA-SQS y el ALB Controller necesitan (IRSA), y `engine_version = "15.3"` ya no
   está disponible en RDS.
@@ -168,15 +296,22 @@ terraform plan -out=tfplan && terraform apply tfplan
 ## Checklist de la práctica
 
 - [x] Infraestructura como Código con Terraform — `fmt -check` y `validate` limpios en root y ambientes
-- [~] Kubernetes con auto-scaling — KEDA apunta al Deployment correcto; falta IRSA para el trigger SQS
+- [~] Kubernetes con auto-scaling — KEDA escala por CPU/memoria/RPS; el trigger SQS necesita IRSA y un consumidor
 - [~] Service Mesh con Istio — manifiestos válidos, pero Istio no se instala y los hosts canary/mirror no existen
-- [~] Chaos Engineering — los `ChaosExperiment` están; falta el `ChaosEngine` que los dispara
+- [x] Chaos Engineering — `ChaosExperiment` + `ChaosEngine` + RBAC, con el veredicto leído del engine
 - [x] Blue/Green deployments — imagen versionada, primer despliegue soportado y rollback por color
-- [~] Monitoreo con Prometheus/Grafana — scrape, reglas y dashboard correctos, sin app que emita las métricas
-- [ ] GitOps con ArgoCD — solo `argocd app sync`; sin `Application` ni repo de manifiestos
+- [x] Monitoreo con Prometheus/Grafana — el servicio emite las métricas que consultan alertas y dashboard, verificado con Prometheus real
+- [x] GitOps con ArgoCD — `AppProject` + `Application` por ambiente y el pipeline publicando la versión en Git
 - [x] Recovery automático — PDB + verificación de las tres probes sobre el Deployment activo
-- [ ] Secret Management con Vault — `VAULT_ADDR` declarado y sin uso; el secreto viaja por `TF_VAR_db_password`
-- [~] Pruebas de rendimiento automatizadas — 4 escenarios K6 listos; el pipeline llama a `k6` sin instalarlo
+- [x] Secret Management con Vault — `ExternalSecret` en el clúster y `withVault` para Terraform; ningún valor en el repositorio
+- [x] Pruebas de rendimiento automatizadas — 4 escenarios K6 contra un servicio que ahora existe y responde `/health`
 
-Leyenda: `[x]` cumple · `[~]` parcial · `[ ]` no cumple. El bloqueo transversal de los parciales es
-que el repositorio no contiene la aplicación ni su Dockerfile.
+Leyenda: `[x]` cumple · `[~]` parcial · `[ ]` no cumple.
+
+**Hasta dónde llega la verificación.** Lo que corre en esta máquina está probado
+ejecutándolo: la aplicación, su imagen, las probes, las métricas contra un Prometheus
+real, K6, Terraform (`validate`) y el render de todos los manifiestos. Lo que necesita
+un clúster —ArgoCD, Vault, Istio, KEDA, Litmus— está verificado **estructuralmente**:
+los manifiestos se validan contra el esquema real de cada CRD (kubeconform con el
+catálogo de CRDs), pero no se han desplegado. Es una diferencia real de confianza y
+conviene tenerla presente al leer los `[x]` de esas filas.

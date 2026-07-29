@@ -8,43 +8,103 @@
       "id": 1,
       "type": "timeseries",
       "title": "Requests por segundo",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
-      "targets": [{ "expr": "sum(rate(app_requests_total[5m]))", "refId": "A" }]
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(app_http_requests_total[5m]))",
+          "refId": "A"
+        }
+      ]
     },
     {
       "id": 2,
       "type": "timeseries",
       "title": "Tiempo de respuesta promedio",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
-      "targets": [{ "expr": "avg(rate(app_response_time_seconds_sum[5m]) / rate(app_response_time_seconds_count[5m]))", "refId": "A" }]
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "targets": [
+        {
+          "expr": "avg(rate(app_response_time_seconds_sum[5m]) / rate(app_response_time_seconds_count[5m]))",
+          "refId": "A"
+        }
+      ]
     },
     {
       "id": 3,
       "type": "stat",
       "title": "Tasa de errores",
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
-      "targets": [{ "expr": "app_error_rate", "refId": "A" }]
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(app_http_requests_total{status_code=~\"5..\"}[5m])) / sum(rate(app_http_requests_total[5m])) * 100",
+          "refId": "A"
+        }
+      ]
     },
     {
       "id": 4,
       "type": "timeseries",
       "title": "CPU por contenedor",
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
-      "targets": [{ "expr": "rate(container_cpu_usage_seconds_total[5m]) * 100", "refId": "A" }]
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 8
+      },
+      "targets": [
+        {
+          "expr": "rate(container_cpu_usage_seconds_total[5m]) * 100",
+          "refId": "A"
+        }
+      ]
     },
     {
       "id": 5,
       "type": "timeseries",
       "title": "Memoria por contenedor",
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
-      "targets": [{ "expr": "container_memory_usage_bytes", "refId": "A" }]
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 8
+      },
+      "targets": [
+        {
+          "expr": "container_memory_usage_bytes",
+          "refId": "A"
+        }
+      ]
     },
     {
       "id": 6,
       "type": "timeseries",
       "title": "Réplicas del deployment (HPA)",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
-      "targets": [{ "expr": "kube_deployment_status_replicas{deployment=\"jenkins-cloud-native-app\"}", "refId": "A" }]
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "targets": [
+        {
+          "expr": "kube_deployment_status_replicas{deployment=\"jenkins-cloud-native-app\"}",
+          "refId": "A"
+        }
+      ]
     }
   ]
 }

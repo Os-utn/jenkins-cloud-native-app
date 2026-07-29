@@ -1,0 +1,16 @@
+.git
+.gitignore
+**/node_modules
+**/coverage
+**/.terraform
+**/*.tfstate*
+infrastructure
+kubernetes
+monitoring
+chaos
+scripts
+tests
+docker
+*.md
+Jenkinsfile*
+.DS_Store

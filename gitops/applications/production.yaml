@@ -1,0 +1,47 @@
+# Producción: GitOps SIN autosincronización, a propósito.
+#
+# El despliegue de producción es Blue/Green y lo conduce el pipeline: crea el
+# Deployment del color nuevo, corre la prueba de humo y mueve el selector del
+# Service. Con `automated.selfHeal` activo, ArgoCD vería ese Service como una
+# desviación respecto al repositorio y devolvería el selector al color anterior
+# a mitad del switch, mandando tráfico a la versión que se estaba retirando.
+# Y con `prune` borraría el Deployment de color, que no existe en el overlay.
+#
+# La Application se conserva porque sigue aportando lo que sí es compatible:
+# detección de desviaciones, historial de sincronizaciones y un botón de sync
+# manual para restaurar el estado declarado. El despliegue progresivo lo hace el
+# pipeline; ArgoCD observa y avisa.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: jenkins-cloud-native-app-production
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: jenkins-cloud-native-app
+
+  source:
+    repoURL: https://github.com/Os-utn/jenkins-cloud-native-app.git
+    targetRevision: main
+    path: kubernetes/overlays/production
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: production
+
+  # Sin bloque `automated`: la sincronización es manual (o la lanza el pipeline
+  # con `argocd app sync` cuando el despliegue NO es Blue/Green).
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
+
+  # El selector del Service lo mueve el Blue/Green: ignorar ese campo evita que
+  # producción aparezca permanentemente OutOfSync por un cambio esperado.
+  ignoreDifferences:
+    - group: ''
+      kind: Service
+      name: jenkins-cloud-native-app
+      jsonPointers:
+        - /spec/selector/color
+        - /metadata/labels/color

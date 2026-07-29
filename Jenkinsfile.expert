@@ -67,10 +67,40 @@ pipeline {
                     }
                     steps {
                         echo '🔐 Escaneando dependencias...'
+                        // Solo el sistema de archivos: la imagen todavía no existe en
+                        // este punto del pipeline. Se escanea después de construirla.
+                        sh 'trivy fs --severity HIGH,CRITICAL --exit-code 0 .'
+                    }
+                }
+
+                stage('Pruebas de la Aplicación') {
+                    agent {
+                        docker {
+                            image 'node:20-alpine'
+                            args '-u root'
+                        }
+                    }
+                    steps {
+                        echo '🧪 Ejecutando pruebas unitarias del servicio...'
                         sh '''
-                            trivy fs --severity HIGH,CRITICAL --exit-code 0 .
-                            trivy image ${DOCKER_REGISTRY}/${APP_NAME}:${APP_VERSION} --severity HIGH,CRITICAL
+                            cd app
+                            npm ci
+                            npm run lint
+                            npm run test:unit
                         '''
+                    }
+                    post {
+                        always {
+                            junit allowEmptyResults: true, testResults: 'app/coverage/junit.xml'
+                            publishHTML([
+                                allowMissing: true,
+                                alwaysLinkToLastBuild: false,
+                                keepAll: true,
+                                reportDir: 'app/coverage/lcov-report/',
+                                reportFiles: 'index.html',
+                                reportName: 'Cobertura del servicio'
+                            ])
+                        }
                     }
                 }
 
@@ -99,32 +129,57 @@ pipeline {
             steps {
                 echo '🏗 Desplegando infraestructura con Terraform...'
                 script {
-                    sh """
-                        cd infrastructure/terraform/environments/${ENVIRONMENT}
+                    // La contraseña de la base se lee de Vault y solo existe como
+                    // variable de entorno durante estos pasos: nunca en un tfvars, ni
+                    // en el estado del job, ni en el repositorio. Jenkins la enmascara
+                    // si aparece en el log.
+                    def vaultConfig = [
+                        vaultUrl: env.VAULT_ADDR,
+                        vaultCredentialId: 'vault-approle',
+                        engineVersion: 2
+                    ]
 
-                        # Inicializar Terraform
-                        terraform init \
-                            -backend-config="bucket=${TF_STATE_BUCKET}" \
-                            -backend-config="key=${APP_NAME}/${ENVIRONMENT}/terraform.tfstate"
+                    def vaultSecrets = [[
+                        path: "secret/jenkins-cloud-native-app/${ENVIRONMENT}/database",
+                        secretValues: [
+                            [envVar: 'TF_VAR_db_password', vaultKey: 'password'],
+                            [envVar: 'TF_VAR_db_user', vaultKey: 'user'],
+                            [envVar: 'TF_VAR_db_name', vaultKey: 'name']
+                        ]
+                    ]]
 
-                        # Planificar cambios
-                        terraform plan -out=tfplan
-                    """
+                    withVault(configuration: vaultConfig, vaultSecrets: vaultSecrets) {
+                        sh """
+                            cd infrastructure/terraform/environments/${ENVIRONMENT}
 
-                    // Aprobación manual para producción (paso de Jenkins, no de shell)
+                            # Inicializar Terraform
+                            terraform init \
+                                -backend-config="bucket=${TF_STATE_BUCKET}" \
+                                -backend-config="key=${APP_NAME}/${ENVIRONMENT}/terraform.tfstate"
+
+                            # Planificar cambios
+                            terraform plan -out=tfplan
+                        """
+                    }
+
+                    // La aprobación queda FUERA del bloque de Vault: una espera humana
+                    // puede durar horas y no hay razón para mantener la credencial en el
+                    // entorno del agente mientras tanto. El apply la vuelve a pedir.
                     if (ENVIRONMENT == 'production') {
                         echo '📝 Revisión manual requerida para producción'
                         input message: '¿Aprobar despliegue en producción?', ok: 'Sí'
                     }
 
-                    sh """
-                        cd infrastructure/terraform/environments/${ENVIRONMENT}
+                    withVault(configuration: vaultConfig, vaultSecrets: vaultSecrets) {
+                        sh """
+                            cd infrastructure/terraform/environments/${ENVIRONMENT}
 
-                        terraform apply tfplan
+                            terraform apply tfplan
 
-                        # Guardar outputs
-                        terraform output -json > outputs.json
-                    """
+                            # Los outputs incluyen endpoints de RDS y ElastiCache
+                            terraform output -json > outputs.json
+                        """
+                    }
                 }
             }
         }
@@ -148,6 +203,12 @@ pipeline {
                             --tag ${ECR_REGISTRY}/${APP_NAME}:${APP_VERSION} \
                             --tag ${ECR_REGISTRY}/${APP_NAME}:${BUILD_TIMESTAMP} \
                             --push .
+
+                        # El escaneo de la imagen va aquí, no en la etapa de validación:
+                        # allí todavía no existe nada que escanear.
+                        docker run --rm aquasec/trivy:latest image \
+                            --severity HIGH,CRITICAL --exit-code 0 \
+                            ${ECR_REGISTRY}/${APP_NAME}:${APP_VERSION}
                     """
                 }
             }
@@ -166,14 +227,20 @@ pipeline {
                         'spike': 1000
                     ]
 
+                    // K6 corre como contenedor: el agente no tiene el binario instalado
+                    def targetUrl = "http://${APP_NAME}.${ENVIRONMENT}.svc.cluster.local:8080"
+
                     scenarios.each { name, users ->
                         sh """
                             echo "=== Ejecutando prueba: ${name} con ${users} usuarios ==="
-                            k6 run \
+                            docker run --rm \
+                                -v \$(pwd)/tests/performance:/scripts \
+                                grafana/k6 run \
                                 -e SCENARIO=${name} \
                                 -e USERS=${users} \
                                 -e DURATION=60s \
-                                tests/performance/scenario.js
+                                -e BASE_URL=${targetUrl} \
+                                /scripts/scenario.js
                         """
                     }
                 }
@@ -271,14 +338,15 @@ EOF
             steps {
                 echo '🧪 Ejecutando experimentos de Chaos Engineering...'
                 script {
-                    // Instalar Litmus
+                    // El operador es cluster-wide; los experimentos, la ServiceAccount y los
+                    // engines viven en el namespace de la aplicación, que es donde el engine
+                    // busca sus targets.
                     sh """
-                        kubectl create ns chaos-testing --dry-run=client -o yaml | kubectl apply -f -
                         kubectl apply -f https://litmuschaos.github.io/litmus/litmus-operator-latest.yaml
-                        kubectl apply -f chaos/experiments/
+                        kubectl apply -f chaos/rbac.yaml -n ${ENVIRONMENT}
+                        kubectl apply -f chaos/experiments/ -n ${ENVIRONMENT}
                     """
 
-                    // Ejecutar experimentos
                     def experiments = [
                         'pod-failure': 'Pod Failure Experiment',
                         'network-latency': 'Network Latency Experiment'
@@ -287,18 +355,29 @@ EOF
                     experiments.each { name, description ->
                         sh """
                             echo "=== Ejecutando: ${description} ==="
-                            kubectl apply -f chaos/experiments/${name}.yaml
+                            # El ChaosEngine es el que dispara el experimento; aplicar solo el
+                            # ChaosExperiment no ejecuta nada ni genera veredicto.
+                            kubectl delete chaosengine ${name} -n ${ENVIRONMENT} --ignore-not-found
+                            kubectl apply -f chaos/engines/${name}.yaml -n ${ENVIRONMENT}
 
-                            # Esperar a que termine
+                            # El veredicto se lee del propio engine, así no hay que adivinar
+                            # el nombre del ChaosResult (<engine>-<experimento>).
                             timeout 300 sh -c '
-                                while [ "\$(kubectl get chaosresult ${name}-result -o jsonpath="{.status.experimentStatus.verdict}" 2>/dev/null)" != "Pass" ]; do
-                                    echo "Esperando experimento ${name}..."
+                                verdict=""
+                                while [ "\$verdict" = "" ] || [ "\$verdict" = "Awaited" ]; do
                                     sleep 10
+                                    verdict=\$(kubectl get chaosengine ${name} -n ${ENVIRONMENT} \
+                                        -o jsonpath="{.status.experiments[0].verdict}" 2>/dev/null)
+                                    echo "Experimento ${name}: \${verdict:-pendiente}"
                                 done
+                                [ "\$verdict" = "Pass" ]
                             '
 
-                            # Verificar recuperación
-                            kubectl get pods -n ${ENVIRONMENT} | grep -v Terminating
+                            # Detener el engine y verificar que los pods se recuperaron
+                            kubectl patch chaosengine ${name} -n ${ENVIRONMENT} --type merge \
+                                -p '{"spec":{"engineState":"stop"}}'
+                            kubectl wait --for=condition=available deployment \
+                                -l app=${APP_NAME} -n ${ENVIRONMENT} --timeout=180s
                         """
                     }
                 }
@@ -454,13 +533,17 @@ EOF
                             -n monitoring --dry-run=client -o yaml | kubectl apply -f -
                     """
 
-                    // Verificar métricas
+                    // Métricas que el servicio expone realmente en /metrics y que
+                    // consultan las reglas de alerta. Los nombres anteriores
+                    // (app_requests_total, app_error_rate, container_cpu_usage) no
+                    // los emite nadie: container_* viene de cAdvisor con el sufijo
+                    // completo, y la tasa de error es una expresión, no una métrica.
                     def metrics = [
-                        'app_requests_total',
-                        'app_response_time_seconds',
-                        'app_error_rate',
-                        'container_cpu_usage',
-                        'container_memory_usage'
+                        'app_http_requests_total',
+                        'app_response_time_seconds_count',
+                        'app_cache_operations_total',
+                        'container_cpu_usage_seconds_total',
+                        'container_memory_usage_bytes'
                     ]
 
                     metrics.each { metric ->
@@ -474,26 +557,55 @@ EOF
             }
         }
 
-        stage('GitOps Sync con ArgoCD') {
-            when {
-                expression { ENVIRONMENT == 'production' }
-            }
+        stage('GitOps: publicar la versión en el repositorio') {
             agent { label 'docker' }
             steps {
-                echo '🔄 Sincronizando con ArgoCD...'
+                echo '🔄 Publicando la versión desplegada en Git...'
                 script {
-                    sh """
-                        argocd app sync ${APP_NAME}-${ENVIRONMENT} \
-                            --grpc-web \
-                            --server argocd.example.com
+                    // GitOps invierte quién empuja: el pipeline NO aplica el cambio en el
+                    // clúster, escribe la versión deseada en el repositorio y ArgoCD la
+                    // lleva al clúster. Un 'argocd app sync' disparado desde aquí sería
+                    // un despliegue imperativo con otro nombre.
+                    def image = "${DOCKER_REGISTRY}/${APP_NAME}"
 
-                        # Esperar sincronización
-                        argocd app wait ${APP_NAME}-${ENVIRONMENT} \
-                            --health \
-                            --timeout 300 \
-                            --grpc-web \
-                            --server argocd.example.com
-                    """
+                    withCredentials([usernamePassword(
+                        credentialsId: 'github-credentials',
+                        usernameVariable: 'GIT_USER',
+                        passwordVariable: 'GIT_TOKEN'
+                    )]) {
+                        sh """
+                            cd kubernetes/overlays/${ENVIRONMENT}
+                            kustomize edit set image ${image}=${image}:${params.APP_VERSION}
+                            cd \$(git rev-parse --show-toplevel)
+
+                            git add kubernetes/overlays/${ENVIRONMENT}/kustomization.yaml
+
+                            # Sin cambios (redespliegue de la misma versión) no hay commit
+                            if git diff --cached --quiet; then
+                                echo "La versión ${params.APP_VERSION} ya estaba publicada en ${ENVIRONMENT}"
+                            else
+                                git -c user.email=jenkins@example.com -c user.name=Jenkins \
+                                    commit -m "chore(${ENVIRONMENT}): desplegar ${APP_NAME}:${params.APP_VERSION} [skip ci]"
+
+                                # [skip ci] evita el bucle: este commit no debe disparar otro build
+                                git push https://\${GIT_USER}:\${GIT_TOKEN}@github.com/Os-utn/${APP_NAME}.git HEAD:main
+                            fi
+                        """
+                    }
+
+                    // dev y staging tienen autosync: se espera a que ArgoCD haya llevado el
+                    // clúster al commit recién publicado. En producción el despliegue lo
+                    // condujo Blue/Green y su Application es de sincronización manual.
+                    if (ENVIRONMENT != 'production') {
+                        sh """
+                            argocd app wait ${APP_NAME}-${ENVIRONMENT} \
+                                --health \
+                                --sync \
+                                --timeout 300 \
+                                --grpc-web \
+                                --server argocd.example.com
+                        """
+                    }
                 }
             }
         }

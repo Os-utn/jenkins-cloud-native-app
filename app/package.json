@@ -1,0 +1,42 @@
+{
+  "name": "jenkins-cloud-native-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Servicio de órdenes desplegado por el pipeline: expone /health, /ready y /metrics en 8080, con PostgreSQL (RDS) y Redis (ElastiCache)",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "lint": "node --check src/index.js && node --check src/app.js",
+    "test:unit": "jest tests/unit --coverage --forceExit",
+    "test:integration": "jest tests/integration --runInBand --forceExit"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pg": "^8.12.0",
+    "prom-client": "^15.1.3",
+    "redis": "^4.6.14"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0",
+    "jest-junit": "^17.0.0",
+    "supertest": "^7.0.0"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "coverageDirectory": "coverage",
+    "coverageReporters": [
+      "lcov",
+      "text"
+    ],
+    "reporters": [
+      "default",
+      [
+        "jest-junit",
+        {
+          "outputDirectory": "coverage",
+          "outputName": "junit.xml"
+        }
+      ]
+    ]
+  }
+}

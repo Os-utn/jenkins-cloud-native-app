@@ -8,3 +8,7 @@ crash.log
 *.tfvars
 !*.tfvars.example
 .DS_Store
+
+# Aplicación Node
+node_modules/
+coverage/

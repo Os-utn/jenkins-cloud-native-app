@@ -51,3 +51,37 @@ spec:
           env:
             - name: PORT
               value: "8080"
+            # El namespace ES el ambiente (dev/staging/production): tomarlo de aquí
+            # evita mantener el mismo dato repetido en cada overlay.
+            - name: ENVIRONMENT
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # Credenciales materializadas por External Secrets desde Vault. Ningún
+            # valor sensible aparece en este manifiesto ni en el repositorio: solo
+            # la referencia al Secret que ExternalSecret crea en el clúster.
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: jenkins-cloud-native-app-credentials
+                  key: db-host
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: jenkins-cloud-native-app-credentials
+                  key: db-name
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: jenkins-cloud-native-app-credentials
+                  key: db-user
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: jenkins-cloud-native-app-credentials
+                  key: db-password
+            - name: REDIS_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: jenkins-cloud-native-app-credentials
+                  key: redis-host

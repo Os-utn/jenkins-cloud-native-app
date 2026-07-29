@@ -1,8 +1,8 @@
 apiVersion: litmuschaos.io/v1alpha1
 kind: ChaosExperiment
 metadata:
+  # Sin namespace fijo: se aplica en el namespace de la aplicación (ver pod-failure.yaml)
   name: network-latency
-  namespace: chaos-testing
 spec:
   definition:
     scope: Namespaced
