@@ -1,0 +1,44 @@
+# Acota qué puede desplegar ArgoCD y dónde: sin un AppProject, las Applications
+# caen en 'default', que permite cualquier repo, cualquier clúster y cualquier
+# recurso — incluidos ClusterRole o CRDs.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: jenkins-cloud-native-app
+  namespace: argocd
+spec:
+  description: Servicio de órdenes de la práctica y sus ambientes
+
+  sourceRepos:
+    - https://github.com/Os-utn/jenkins-cloud-native-app.git
+
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: dev
+    - server: https://kubernetes.default.svc
+      namespace: staging
+    - server: https://kubernetes.default.svc
+      namespace: production
+
+  # La aplicación solo despliega recursos con ámbito de namespace
+  clusterResourceWhitelist: []
+
+  namespaceResourceWhitelist:
+    - group: ''
+      kind: Service
+    - group: ''
+      kind: ConfigMap
+    - group: apps
+      kind: Deployment
+    - group: networking.k8s.io
+      kind: Ingress
+    - group: policy
+      kind: PodDisruptionBudget
+    - group: external-secrets.io
+      kind: ExternalSecret
+
+  # Los Secrets los materializa External Secrets desde Vault, no ArgoCD:
+  # así ningún valor sensible pasa por el repositorio ni por el diff de sync.
+  namespaceResourceBlacklist:
+    - group: ''
+      kind: Secret

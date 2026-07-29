@@ -129,32 +129,57 @@ pipeline {
             steps {
                 echo '🏗 Desplegando infraestructura con Terraform...'
                 script {
-                    sh """
-                        cd infrastructure/terraform/environments/${ENVIRONMENT}
+                    // La contraseña de la base se lee de Vault y solo existe como
+                    // variable de entorno durante estos pasos: nunca en un tfvars, ni
+                    // en el estado del job, ni en el repositorio. Jenkins la enmascara
+                    // si aparece en el log.
+                    def vaultConfig = [
+                        vaultUrl: env.VAULT_ADDR,
+                        vaultCredentialId: 'vault-approle',
+                        engineVersion: 2
+                    ]
 
-                        # Inicializar Terraform
-                        terraform init \
-                            -backend-config="bucket=${TF_STATE_BUCKET}" \
-                            -backend-config="key=${APP_NAME}/${ENVIRONMENT}/terraform.tfstate"
+                    def vaultSecrets = [[
+                        path: "secret/jenkins-cloud-native-app/${ENVIRONMENT}/database",
+                        secretValues: [
+                            [envVar: 'TF_VAR_db_password', vaultKey: 'password'],
+                            [envVar: 'TF_VAR_db_user', vaultKey: 'user'],
+                            [envVar: 'TF_VAR_db_name', vaultKey: 'name']
+                        ]
+                    ]]
 
-                        # Planificar cambios
-                        terraform plan -out=tfplan
-                    """
+                    withVault(configuration: vaultConfig, vaultSecrets: vaultSecrets) {
+                        sh """
+                            cd infrastructure/terraform/environments/${ENVIRONMENT}
 
-                    // Aprobación manual para producción (paso de Jenkins, no de shell)
+                            # Inicializar Terraform
+                            terraform init \
+                                -backend-config="bucket=${TF_STATE_BUCKET}" \
+                                -backend-config="key=${APP_NAME}/${ENVIRONMENT}/terraform.tfstate"
+
+                            # Planificar cambios
+                            terraform plan -out=tfplan
+                        """
+                    }
+
+                    // La aprobación queda FUERA del bloque de Vault: una espera humana
+                    // puede durar horas y no hay razón para mantener la credencial en el
+                    // entorno del agente mientras tanto. El apply la vuelve a pedir.
                     if (ENVIRONMENT == 'production') {
                         echo '📝 Revisión manual requerida para producción'
                         input message: '¿Aprobar despliegue en producción?', ok: 'Sí'
                     }
 
-                    sh """
-                        cd infrastructure/terraform/environments/${ENVIRONMENT}
+                    withVault(configuration: vaultConfig, vaultSecrets: vaultSecrets) {
+                        sh """
+                            cd infrastructure/terraform/environments/${ENVIRONMENT}
 
-                        terraform apply tfplan
+                            terraform apply tfplan
 
-                        # Guardar outputs
-                        terraform output -json > outputs.json
-                    """
+                            # Los outputs incluyen endpoints de RDS y ElastiCache
+                            terraform output -json > outputs.json
+                        """
+                    }
                 }
             }
         }
@@ -532,26 +557,55 @@ EOF
             }
         }
 
-        stage('GitOps Sync con ArgoCD') {
-            when {
-                expression { ENVIRONMENT == 'production' }
-            }
+        stage('GitOps: publicar la versión en el repositorio') {
             agent { label 'docker' }
             steps {
-                echo '🔄 Sincronizando con ArgoCD...'
+                echo '🔄 Publicando la versión desplegada en Git...'
                 script {
-                    sh """
-                        argocd app sync ${APP_NAME}-${ENVIRONMENT} \
-                            --grpc-web \
-                            --server argocd.example.com
+                    // GitOps invierte quién empuja: el pipeline NO aplica el cambio en el
+                    // clúster, escribe la versión deseada en el repositorio y ArgoCD la
+                    // lleva al clúster. Un 'argocd app sync' disparado desde aquí sería
+                    // un despliegue imperativo con otro nombre.
+                    def image = "${DOCKER_REGISTRY}/${APP_NAME}"
 
-                        # Esperar sincronización
-                        argocd app wait ${APP_NAME}-${ENVIRONMENT} \
-                            --health \
-                            --timeout 300 \
-                            --grpc-web \
-                            --server argocd.example.com
-                    """
+                    withCredentials([usernamePassword(
+                        credentialsId: 'github-credentials',
+                        usernameVariable: 'GIT_USER',
+                        passwordVariable: 'GIT_TOKEN'
+                    )]) {
+                        sh """
+                            cd kubernetes/overlays/${ENVIRONMENT}
+                            kustomize edit set image ${image}=${image}:${params.APP_VERSION}
+                            cd \$(git rev-parse --show-toplevel)
+
+                            git add kubernetes/overlays/${ENVIRONMENT}/kustomization.yaml
+
+                            # Sin cambios (redespliegue de la misma versión) no hay commit
+                            if git diff --cached --quiet; then
+                                echo "La versión ${params.APP_VERSION} ya estaba publicada en ${ENVIRONMENT}"
+                            else
+                                git -c user.email=jenkins@example.com -c user.name=Jenkins \
+                                    commit -m "chore(${ENVIRONMENT}): desplegar ${APP_NAME}:${params.APP_VERSION} [skip ci]"
+
+                                # [skip ci] evita el bucle: este commit no debe disparar otro build
+                                git push https://\${GIT_USER}:\${GIT_TOKEN}@github.com/Os-utn/${APP_NAME}.git HEAD:main
+                            fi
+                        """
+                    }
+
+                    // dev y staging tienen autosync: se espera a que ArgoCD haya llevado el
+                    // clúster al commit recién publicado. En producción el despliegue lo
+                    // condujo Blue/Green y su Application es de sincronización manual.
+                    if (ENVIRONMENT != 'production') {
+                        sh """
+                            argocd app wait ${APP_NAME}-${ENVIRONMENT} \
+                                --health \
+                                --sync \
+                                --timeout 300 \
+                                --grpc-web \
+                                --server argocd.example.com
+                        """
+                    }
                 }
             }
         }

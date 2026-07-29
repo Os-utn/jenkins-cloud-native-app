@@ -4,10 +4,19 @@ kind: Kustomization
 namespace: dev
 
 resources:
-  - ../../base
+- ../../base
+- externalsecret.yaml
 
 patches:
-  - path: replicas-patch.yaml
-    target:
-      kind: Deployment
-      name: jenkins-cloud-native-app
+- path: replicas-patch.yaml
+  target:
+    kind: Deployment
+    name: jenkins-cloud-native-app
+
+# La versión desplegada vive aquí, no en un 'kubectl set image' del pipeline:
+# el pipeline la actualiza con `kustomize edit set image` y un commit, y ArgoCD
+# despliega ese commit. Es lo que hace que el repositorio sea la fuente de verdad.
+images:
+- name: 123456789012.dkr.ecr.us-east-1.amazonaws.com/jenkins-cloud-native-app
+  newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/jenkins-cloud-native-app
+  newTag: latest

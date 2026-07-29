@@ -1,0 +1,37 @@
+# Ambiente dev: GitOps completo. ArgoCD es el único que escribe en el clúster, así
+# que puede autosincronizar, podar lo que se borre del repo y revertir cualquier
+# cambio manual (selfHeal).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: jenkins-cloud-native-app-dev
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: jenkins-cloud-native-app
+
+  source:
+    repoURL: https://github.com/Os-utn/jenkins-cloud-native-app.git
+    targetRevision: main
+    # El estado deseado es el overlay, no un 'kubectl apply' del pipeline.
+    # La versión de la imagen vive en su kustomization.yaml y el pipeline la
+    # actualiza con un commit, que es lo que dispara el despliegue.
+    path: kubernetes/overlays/dev
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: dev
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 2m
