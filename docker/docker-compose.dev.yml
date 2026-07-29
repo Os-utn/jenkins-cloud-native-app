@@ -1,0 +1,60 @@
+# Stack local de la aplicación: sustituye a RDS y ElastiCache para poder ejecutar y
+# verificar el servicio sin desplegar infraestructura en AWS.
+#   docker compose -f docker/docker-compose.dev.yml up -d --build
+name: jenkins-cloud-native-app
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: apppassword
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appuser -d appdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      # El contexto es la raíz porque es el mismo build que hace el pipeline
+      context: ..
+      dockerfile: Dockerfile
+    environment:
+      PORT: 8080
+      ENVIRONMENT: development
+      SERVICE_NAME: jenkins-cloud-native-app
+      DB_HOST: postgres
+      DB_NAME: appdb
+      DB_USER: appuser
+      # Credencial de un stack local desechable. En el clúster viene del Secret.
+      DB_PASSWORD: apppassword
+      REDIS_HOST: redis
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v2.53.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    volumes:
+      - ../monitoring/prometheus/prometheus.dev.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - app

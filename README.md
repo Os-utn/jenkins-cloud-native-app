@@ -12,6 +12,11 @@ métricas y **recovery automático** de servicios.
 
 ```text
 jenkins-cloud-native-app/
+├── app/                           # el servicio que despliega el pipeline
+│   ├── src/                       # app.js (rutas), config, metrics, db, cache
+│   └── tests/{unit,integration}/
+├── Dockerfile                     # imagen multi-stage que construye el pipeline
+├── docker/docker-compose.dev.yml  # Postgres + Redis locales para ejecutarlo sin AWS
 ├── infrastructure/terraform/
 │   ├── main.tf                    # VPC + EKS + RDS + ElastiCache (módulos)
 │   ├── variables.tf / outputs.tf
@@ -38,13 +43,60 @@ jenkins-cloud-native-app/
 └── README.md
 ```
 
+## La aplicación
+
+Servicio de órdenes en Node.js/Express que escucha en **8080** —el puerto que ya
+esperaban los manifiestos— con PostgreSQL (RDS) y Redis (ElastiCache) como dependencias.
+
+| Endpoint | Para qué |
+| --- | --- |
+| `GET /health` | **Liveness y startup.** Solo responde si el proceso vive; no consulta dependencias |
+| `GET /ready` | **Readiness.** 503 si PostgreSQL no responde; el caché caído no lo hace fallar |
+| `GET /metrics` | Formato de exposición de Prometheus: `app_http_requests_total`, `app_response_time_seconds`, `app_cache_operations_total` y las métricas del proceso |
+| `POST /orders` | Crea una orden (valida entrada, 400 si es inválida) |
+| `GET /orders/:id` | Lee con caché en Redis (`source: cache` o `database`) |
+| `GET /orders` | Lista las últimas órdenes (límite acotado a 200) |
+
+Dos decisiones que conviene no deshacer sin pensarlo:
+
+- **`/health` no toca la base de datos a propósito.** Si el liveness dependiera de RDS,
+  una caída de la base haría fallar el liveness de todas las réplicas y Kubernetes las
+  reiniciaría en cascada, empeorando el incidente. Esa comprobación va en `/ready`, que
+  saca el pod del Service sin reiniciarlo.
+- **El `reconnectStrategy` de Redis nunca devuelve un `Error`.** En la práctica anterior
+  devolverlo hacía que node-redis cerrara el cliente de forma permanente: tras un corte
+  largo el servicio ya no volvía a conectarse aunque Redis regresara. Verificado aquí con
+  un corte de 80s: se reconecta solo en menos de 10s.
+
+```bash
+# Ejecutar en local (sustituye RDS y ElastiCache por contenedores)
+docker compose -f docker/docker-compose.dev.yml up -d --build
+curl http://localhost:8080/ready
+curl -X POST http://localhost:8080/orders -H 'Content-Type: application/json' \
+     -d '{"customer":"Osmar","amount":149.5}'
+curl http://localhost:8080/orders/1     # 1a vez: database
+curl http://localhost:8080/orders/1     # 2a vez: cache
+
+# Pruebas
+cd app && npm ci && npm run test:unit          # 21 tests, sin dependencias
+npm run test:integration                       # 11 tests contra el stack levantado
+
+# Con Prometheus scrapeando el servicio
+docker compose -f docker/docker-compose.dev.yml --profile monitoring up -d
+open http://localhost:9090/targets
+```
+
+La imagen es multi-stage: la final no lleva dependencias de desarrollo, corre como
+usuario `node` (no root), trae `HEALTHCHECK` y usa `tini` como PID 1 para que el
+`SIGTERM` de un rollout llegue al proceso y el cierre ordenado se ejecute.
+
 ## Etapas del pipeline (`Jenkinsfile.expert`)
 
 | Etapa | Qué hace | Condición |
 | --- | --- | --- |
-| Validación de Código y Seguridad | SonarQube + Trivy (fs e imagen) + git-secrets/trufflehog (paralelo) | siempre |
+| Validación de Código y Seguridad | SonarQube + Trivy (fs) + git-secrets/trufflehog + pruebas unitarias del servicio (paralelo) | siempre |
 | Infraestructura como Código | `terraform init/plan/apply` por ambiente; **aprobación manual en producción** | `DEPLOY_INFRASTRUCTURE` |
-| Build y Push de Imágenes | `docker buildx` multi-arch (amd64+arm64) → ECR | siempre |
+| Build y Push de Imágenes | `docker buildx` multi-arch (amd64+arm64) → ECR + escaneo Trivy de la imagen ya construida | siempre |
 | Rendimiento y Escalabilidad | K6 con 4 escenarios: smoke(10), load(100), stress(500), spike(1000) | siempre |
 | Service Mesh con Istio | VirtualService (canary 90/10, mirror, retries, fault injection) + DestinationRule (circuit breaking) | producción |
 | Chaos Engineering | Litmus: pod-failure y network-latency, espera del veredicto `Pass` | `RUN_CHAOS_EXPERIMENTS` y NO producción |
@@ -162,9 +214,9 @@ terraform plan -out=tfplan && terraform apply tfplan
 - La consulta de "métrica" `container_cpu_usage` / `container_memory_usage` no existe con esos
   nombres exactos en cAdvisor (`container_cpu_usage_seconds_total`, `container_memory_usage_bytes`);
   la etapa solo imprime la respuesta de Prometheus, no falla.
-- **No hay aplicación ni Dockerfile en el repo**: la etapa `docker buildx build ... .` no puede
-  completar, y todo lo que la sigue (K6, HPA/KEDA, Blue/Green, probes) describe un servicio que este
-  repositorio no contiene.
+- El `ScaledObject` de KEDA declara un trigger sobre la cola SQS `<app>-queue`, pero el servicio no
+  consume esa cola: hoy escala por CPU, memoria y RPS. Para que el trigger tenga efecto real falta
+  un consumidor (y la cola en Terraform).
 - **GitOps y Vault son declarativos solo de nombre**: no hay `Application` de ArgoCD ni repo de
   manifiestos declarado, y `VAULT_ADDR` se define sin que nada lo use (la higiene real del secreto la
   da `TF_VAR_db_password`, no Vault).
@@ -175,15 +227,14 @@ terraform plan -out=tfplan && terraform apply tfplan
 ## Checklist de la práctica
 
 - [x] Infraestructura como Código con Terraform — `fmt -check` y `validate` limpios en root y ambientes
-- [~] Kubernetes con auto-scaling — KEDA apunta al Deployment correcto; falta IRSA para el trigger SQS
+- [~] Kubernetes con auto-scaling — KEDA escala por CPU/memoria/RPS; el trigger SQS necesita IRSA y un consumidor
 - [~] Service Mesh con Istio — manifiestos válidos, pero Istio no se instala y los hosts canary/mirror no existen
 - [x] Chaos Engineering — `ChaosExperiment` + `ChaosEngine` + RBAC, con el veredicto leído del engine
 - [x] Blue/Green deployments — imagen versionada, primer despliegue soportado y rollback por color
-- [~] Monitoreo con Prometheus/Grafana — scrape, reglas y dashboard correctos, sin app que emita las métricas
+- [x] Monitoreo con Prometheus/Grafana — el servicio emite las métricas que consultan alertas y dashboard, verificado con Prometheus real
 - [ ] GitOps con ArgoCD — solo `argocd app sync`; sin `Application` ni repo de manifiestos
 - [x] Recovery automático — PDB + verificación de las tres probes sobre el Deployment activo
 - [ ] Secret Management con Vault — `VAULT_ADDR` declarado y sin uso; el secreto viaja por `TF_VAR_db_password`
-- [~] Pruebas de rendimiento automatizadas — 4 escenarios K6 listos; el pipeline llama a `k6` sin instalarlo
+- [x] Pruebas de rendimiento automatizadas — 4 escenarios K6 contra un servicio que ahora existe y responde `/health`
 
-Leyenda: `[x]` cumple · `[~]` parcial · `[ ]` no cumple. El bloqueo transversal de los parciales es
-que el repositorio no contiene la aplicación ni su Dockerfile.
+Leyenda: `[x]` cumple · `[~]` parcial · `[ ]` no cumple.

@@ -67,10 +67,40 @@ pipeline {
                     }
                     steps {
                         echo '🔐 Escaneando dependencias...'
+                        // Solo el sistema de archivos: la imagen todavía no existe en
+                        // este punto del pipeline. Se escanea después de construirla.
+                        sh 'trivy fs --severity HIGH,CRITICAL --exit-code 0 .'
+                    }
+                }
+
+                stage('Pruebas de la Aplicación') {
+                    agent {
+                        docker {
+                            image 'node:20-alpine'
+                            args '-u root'
+                        }
+                    }
+                    steps {
+                        echo '🧪 Ejecutando pruebas unitarias del servicio...'
                         sh '''
-                            trivy fs --severity HIGH,CRITICAL --exit-code 0 .
-                            trivy image ${DOCKER_REGISTRY}/${APP_NAME}:${APP_VERSION} --severity HIGH,CRITICAL
+                            cd app
+                            npm ci
+                            npm run lint
+                            npm run test:unit
                         '''
+                    }
+                    post {
+                        always {
+                            junit allowEmptyResults: true, testResults: 'app/coverage/junit.xml'
+                            publishHTML([
+                                allowMissing: true,
+                                alwaysLinkToLastBuild: false,
+                                keepAll: true,
+                                reportDir: 'app/coverage/lcov-report/',
+                                reportFiles: 'index.html',
+                                reportName: 'Cobertura del servicio'
+                            ])
+                        }
                     }
                 }
 
@@ -148,6 +178,12 @@ pipeline {
                             --tag ${ECR_REGISTRY}/${APP_NAME}:${APP_VERSION} \
                             --tag ${ECR_REGISTRY}/${APP_NAME}:${BUILD_TIMESTAMP} \
                             --push .
+
+                        # El escaneo de la imagen va aquí, no en la etapa de validación:
+                        # allí todavía no existe nada que escanear.
+                        docker run --rm aquasec/trivy:latest image \
+                            --severity HIGH,CRITICAL --exit-code 0 \
+                            ${ECR_REGISTRY}/${APP_NAME}:${APP_VERSION}
                     """
                 }
             }
@@ -166,14 +202,20 @@ pipeline {
                         'spike': 1000
                     ]
 
+                    // K6 corre como contenedor: el agente no tiene el binario instalado
+                    def targetUrl = "http://${APP_NAME}.${ENVIRONMENT}.svc.cluster.local:8080"
+
                     scenarios.each { name, users ->
                         sh """
                             echo "=== Ejecutando prueba: ${name} con ${users} usuarios ==="
-                            k6 run \
+                            docker run --rm \
+                                -v \$(pwd)/tests/performance:/scripts \
+                                grafana/k6 run \
                                 -e SCENARIO=${name} \
                                 -e USERS=${users} \
                                 -e DURATION=60s \
-                                tests/performance/scenario.js
+                                -e BASE_URL=${targetUrl} \
+                                /scripts/scenario.js
                         """
                     }
                 }
@@ -466,13 +508,17 @@ EOF
                             -n monitoring --dry-run=client -o yaml | kubectl apply -f -
                     """
 
-                    // Verificar métricas
+                    // Métricas que el servicio expone realmente en /metrics y que
+                    // consultan las reglas de alerta. Los nombres anteriores
+                    // (app_requests_total, app_error_rate, container_cpu_usage) no
+                    // los emite nadie: container_* viene de cAdvisor con el sufijo
+                    // completo, y la tasa de error es una expresión, no una métrica.
                     def metrics = [
-                        'app_requests_total',
-                        'app_response_time_seconds',
-                        'app_error_rate',
-                        'container_cpu_usage',
-                        'container_memory_usage'
+                        'app_http_requests_total',
+                        'app_response_time_seconds_count',
+                        'app_cache_operations_total',
+                        'container_cpu_usage_seconds_total',
+                        'container_memory_usage_bytes'
                     ]
 
                     metrics.each { metric ->
