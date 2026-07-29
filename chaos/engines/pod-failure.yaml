@@ -1,0 +1,29 @@
+# El ChaosExperiment solo DEFINE el experimento; el ChaosEngine es el que lo ejecuta
+# sobre una aplicación concreta y el que produce el veredicto que espera el pipeline.
+# Sin este CR, aplicar chaos/experiments/ no dispara absolutamente nada.
+apiVersion: litmuschaos.io/v1alpha1
+kind: ChaosEngine
+metadata:
+  name: pod-failure
+spec:
+  appinfo:
+    applabel: "app=jenkins-cloud-native-app"
+    appkind: deployment
+  chaosServiceAccount: litmus-admin
+  engineState: active
+  # La app no lleva las anotaciones de Litmus: sin esto el engine no encontraría target
+  annotationCheck: "false"
+  jobCleanUpPolicy: retain
+  experiments:
+    - name: pod-failure
+      spec:
+        components:
+          env:
+            - name: TOTAL_CHAOS_DURATION
+              value: "60"
+            - name: CHAOS_INTERVAL
+              value: "10"
+            - name: FORCE
+              value: "true"
+            - name: PODS_AFFECTED_PERC
+              value: "30"

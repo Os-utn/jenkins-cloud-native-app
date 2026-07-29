@@ -1,0 +1,46 @@
+# Litmus ejecuta los experimentos con esta ServiceAccount: sin ella el ChaosEngine
+# queda en estado de error y nunca produce un veredicto.
+# Se aplica en el mismo namespace que la aplicación bajo prueba.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: litmus-admin
+  labels:
+    name: litmus-admin
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: litmus-admin
+  labels:
+    name: litmus-admin
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events", "configmaps", "secrets", "services"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "deletecollection"]
+  - apiGroups: [""]
+    resources: ["pods/exec", "pods/log", "replicationcontrollers"]
+    verbs: ["create", "get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "daemonsets", "statefulsets"]
+    verbs: ["get", "list", "patch", "update"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "delete", "get", "list", "deletecollection"]
+  - apiGroups: ["litmuschaos.io"]
+    resources: ["chaosengines", "chaosexperiments", "chaosresults"]
+    verbs: ["create", "delete", "get", "list", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: litmus-admin
+  labels:
+    name: litmus-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: litmus-admin
+subjects:
+  - kind: ServiceAccount
+    name: litmus-admin

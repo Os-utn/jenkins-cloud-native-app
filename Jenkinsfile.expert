@@ -271,14 +271,15 @@ EOF
             steps {
                 echo '🧪 Ejecutando experimentos de Chaos Engineering...'
                 script {
-                    // Instalar Litmus
+                    // El operador es cluster-wide; los experimentos, la ServiceAccount y los
+                    // engines viven en el namespace de la aplicación, que es donde el engine
+                    // busca sus targets.
                     sh """
-                        kubectl create ns chaos-testing --dry-run=client -o yaml | kubectl apply -f -
                         kubectl apply -f https://litmuschaos.github.io/litmus/litmus-operator-latest.yaml
-                        kubectl apply -f chaos/experiments/
+                        kubectl apply -f chaos/rbac.yaml -n ${ENVIRONMENT}
+                        kubectl apply -f chaos/experiments/ -n ${ENVIRONMENT}
                     """
 
-                    // Ejecutar experimentos
                     def experiments = [
                         'pod-failure': 'Pod Failure Experiment',
                         'network-latency': 'Network Latency Experiment'
@@ -287,18 +288,29 @@ EOF
                     experiments.each { name, description ->
                         sh """
                             echo "=== Ejecutando: ${description} ==="
-                            kubectl apply -f chaos/experiments/${name}.yaml
+                            # El ChaosEngine es el que dispara el experimento; aplicar solo el
+                            # ChaosExperiment no ejecuta nada ni genera veredicto.
+                            kubectl delete chaosengine ${name} -n ${ENVIRONMENT} --ignore-not-found
+                            kubectl apply -f chaos/engines/${name}.yaml -n ${ENVIRONMENT}
 
-                            # Esperar a que termine
+                            # El veredicto se lee del propio engine, así no hay que adivinar
+                            # el nombre del ChaosResult (<engine>-<experimento>).
                             timeout 300 sh -c '
-                                while [ "\$(kubectl get chaosresult ${name}-result -o jsonpath="{.status.experimentStatus.verdict}" 2>/dev/null)" != "Pass" ]; do
-                                    echo "Esperando experimento ${name}..."
+                                verdict=""
+                                while [ "\$verdict" = "" ] || [ "\$verdict" = "Awaited" ]; do
                                     sleep 10
+                                    verdict=\$(kubectl get chaosengine ${name} -n ${ENVIRONMENT} \
+                                        -o jsonpath="{.status.experiments[0].verdict}" 2>/dev/null)
+                                    echo "Experimento ${name}: \${verdict:-pendiente}"
                                 done
+                                [ "\$verdict" = "Pass" ]
                             '
 
-                            # Verificar recuperación
-                            kubectl get pods -n ${ENVIRONMENT} | grep -v Terminating
+                            # Detener el engine y verificar que los pods se recuperaron
+                            kubectl patch chaosengine ${name} -n ${ENVIRONMENT} --type merge \
+                                -p '{"spec":{"engineState":"stop"}}'
+                            kubectl wait --for=condition=available deployment \
+                                -l app=${APP_NAME} -n ${ENVIRONMENT} --timeout=180s
                         """
                     }
                 }

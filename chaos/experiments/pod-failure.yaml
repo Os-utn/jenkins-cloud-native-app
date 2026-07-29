@@ -1,8 +1,9 @@
 apiVersion: litmuschaos.io/v1alpha1
 kind: ChaosExperiment
 metadata:
+  # Sin namespace fijo: el ChaosEngine solo ve los ChaosExperiment de SU namespace,
+  # así que el pipeline lo aplica en el namespace de la aplicación con -n.
   name: pod-failure
-  namespace: chaos-testing
 spec:
   definition:
     scope: Namespaced
@@ -27,7 +28,9 @@ spec:
     image: "litmuschaos/go-runner:latest"
     args:
       - -c
-      - ./experiments -name pod-failure
+      # El binario de go-runner expone el experimento como 'pod-delete';
+      # '-name pod-failure' no existe y el job terminaría en error.
+      - ./experiments -name pod-delete
     command:
       - /bin/bash
     env:
