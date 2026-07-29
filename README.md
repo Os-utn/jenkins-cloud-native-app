@@ -28,7 +28,10 @@ jenkins-cloud-native-app/
 │   ├── prometheus/prometheus.yml  # service discovery de pods + cAdvisor
 │   ├── alertmanager/rules.yml     # PrometheusRule: errores, latencia, CPU, crashloops
 │   └── grafana/dashboards/
-├── chaos/experiments/             # pod-failure.yaml, network-latency.yaml (Litmus)
+├── chaos/
+│   ├── experiments/               # definición de los experimentos (Litmus)
+│   ├── engines/                   # ChaosEngine: lo que realmente los ejecuta
+│   └── rbac.yaml                  # ServiceAccount litmus-admin + Role/RoleBinding
 ├── scripts/                       # deploy.sh, monitor.sh, rollback.sh
 ├── tests/performance/scenario.js  # K6: smoke / load / stress / spike
 ├── Jenkinsfile.expert
@@ -144,6 +147,13 @@ terraform plan -out=tfplan && terraform apply tfplan
 12. **`sleep 300` bloqueando el agente** — la ventana de rollback ya no es una espera fija: el color
     anterior queda a 0 réplicas, así que `rollback.sh` lo reescala y repunta el Service en segundos,
     y la ventana dura hasta el siguiente despliegue.
+13. **Chaos sin `ChaosEngine`** — `chaos/experiments/` solo define los `ChaosExperiment`; en Litmus el
+    CR que ejecuta un experimento (y el que produce el veredicto) es el `ChaosEngine`, que el PDF
+    nunca crea: la etapa esperaba un `ChaosResult` que jamás aparecía y moría a los 300s. Se agregó
+    `chaos/engines/`, la `ServiceAccount` con RBAC que Litmus exige (`chaos/rbac.yaml`), y el
+    pipeline ahora lee el veredicto del propio engine. Además `pod-failure` ejecutaba
+    `-name pod-failure`, que no existe en el binario de go-runner: el experimento real es
+    `pod-delete`.
 
 **Caveats conocidos (fieles al PDF):**
 
@@ -155,9 +165,6 @@ terraform plan -out=tfplan && terraform apply tfplan
 - **No hay aplicación ni Dockerfile en el repo**: la etapa `docker buildx build ... .` no puede
   completar, y todo lo que la sigue (K6, HPA/KEDA, Blue/Green, probes) describe un servicio que este
   repositorio no contiene.
-- **Falta el `ChaosEngine`**: `chaos/experiments/` define los `ChaosExperiment`, pero en Litmus el CR
-  que dispara un experimento —y el que produce el `ChaosResult` que el pipeline espera— es el
-  `ChaosEngine`. Sin él, el `while` de la etapa agota los 300s.
 - **GitOps y Vault son declarativos solo de nombre**: no hay `Application` de ArgoCD ni repo de
   manifiestos declarado, y `VAULT_ADDR` se define sin que nada lo use (la higiene real del secreto la
   da `TF_VAR_db_password`, no Vault).
@@ -170,7 +177,7 @@ terraform plan -out=tfplan && terraform apply tfplan
 - [x] Infraestructura como Código con Terraform — `fmt -check` y `validate` limpios en root y ambientes
 - [~] Kubernetes con auto-scaling — KEDA apunta al Deployment correcto; falta IRSA para el trigger SQS
 - [~] Service Mesh con Istio — manifiestos válidos, pero Istio no se instala y los hosts canary/mirror no existen
-- [~] Chaos Engineering — los `ChaosExperiment` están; falta el `ChaosEngine` que los dispara
+- [x] Chaos Engineering — `ChaosExperiment` + `ChaosEngine` + RBAC, con el veredicto leído del engine
 - [x] Blue/Green deployments — imagen versionada, primer despliegue soportado y rollback por color
 - [~] Monitoreo con Prometheus/Grafana — scrape, reglas y dashboard correctos, sin app que emita las métricas
 - [ ] GitOps con ArgoCD — solo `argocd app sync`; sin `Application` ni repo de manifiestos
