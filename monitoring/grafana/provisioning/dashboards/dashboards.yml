@@ -1,0 +1,16 @@
+apiVersion: 1
+
+providers:
+  - name: 'jenkins-cloud-native-app'
+    orgId: 1
+    folder: ''
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      # Los dashboards se montan desde monitoring/grafana/dashboards.
+      # En el clúster, el pipeline los publica como ConfigMap en el namespace monitoring;
+      # aquí se cargan directamente para poder verlos sin desplegar nada.
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

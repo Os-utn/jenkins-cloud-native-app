@@ -58,7 +58,7 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "CPU por contenedor",
+      "title": "Uso de CPU del proceso",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -67,7 +67,7 @@
       },
       "targets": [
         {
-          "expr": "rate(container_cpu_usage_seconds_total[5m]) * 100",
+          "expr": "rate(process_cpu_seconds_total[5m]) * 100",
           "refId": "A"
         }
       ]
@@ -75,7 +75,7 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Memoria por contenedor",
+      "title": "Memoria residente del proceso",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -84,7 +84,7 @@
       },
       "targets": [
         {
-          "expr": "container_memory_usage_bytes",
+          "expr": "process_resident_memory_bytes",
           "refId": "A"
         }
       ]

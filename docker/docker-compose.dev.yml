@@ -47,6 +47,8 @@ services:
       redis:
         condition: service_healthy
 
+  # Puertos 9091/3031 y no 9090/3030: así este stack y el de la Práctica 1 pueden
+  # estar levantados a la vez sin pelearse por los puertos.
   prometheus:
     profiles: ["monitoring"]
     image: prom/prometheus:v2.53.0
@@ -55,6 +57,22 @@ services:
     volumes:
       - ../monitoring/prometheus/prometheus.dev.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "9090:9090"
+      - "9091:9090"
     depends_on:
       - app
+
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:11.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      # Credencial de un Grafana local desechable, no de un entorno real
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ../monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3031:3000"
+    depends_on:
+      - prometheus
